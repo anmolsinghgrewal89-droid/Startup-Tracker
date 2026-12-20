@@ -1,32 +1,33 @@
 # Startup Tracker
 
-A Streamlit dashboard for exploring the public Kaggle dataset **Startups & Funding Dataset (2024–2025)** by Sufyan Anayat. The app uses the dataset's original 25 records.
+An interactive dashboard for exploring reported startup funding from the public Kaggle **Startups & Funding Dataset (2024–2025)**.
 
-## Run it
+## Live dashboard
 
-```powershell
-cd outputs/startup-tracker
-py -3.13 -m venv .venv
-.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-streamlit run app.py
-```
+**[Open Startup Tracker on Streamlit Community Cloud](https://startup-tracker-anmolsinghgrewal89-droid.streamlit.app/)**
 
-## Dashboard
+The app is deployed from this repository's `main` branch.
 
-- Filter by startup, industry, country and funding stage
-- Compare reported funding by stage, country and industry
-- Open a company profile to see its stage, industry, country, amount and listed investors
-- Review completeness and duplicate checks, and download any flagged rows
+## Features
+
+- **Explore records:** Search by startup name and filter by industry, country, and funding stage. The overview metrics and charts respond to the active filters.
+- **Compare funding:** See total reported funding, number of startups, countries, and funding stages. Interactive charts compare reported USD amounts by stage, country, and industry.
+- **Review a company:** Open the company profile view for a startup's industry, location, funding stage, reported amount, and listed investors.
+- **Check data quality:** Review missing startup, industry, country, stage, amount, or investor fields, unparseable USD amounts, and exact duplicate records. Quality checks run against the full source data and identify rows for review.
+- **Export records:** Download the visible funding table or export flagged rows from the data-quality view.
 
 ## Dataset and attribution
 
 - **Source:** [Startups & Funding Dataset (2024–2025) on Kaggle](https://www.kaggle.com/datasets/sufya6/startups-and-funding-dataset-20242025)
 - **Author:** Sufyan Anayat
 - **Version:** 1
-- **Rows:** 25
-- **Columns:** Startup Name, Industry, Country, Funding Stage, Raised Amount (USD), Investors
+- **Records:** 25
+- **Fields:** Startup Name, Industry, Country, Funding Stage, Raised Amount (USD), and Investors
 - **License:** CC BY-SA 4.0
-- **Included file:** `data/startups_funding_dataset_2024_2025.csv`, bundled from Kaggle's public dataset download
+- **Bundled CSV:** `data/startups_funding_dataset_2024_2025.csv`
 
-Kaggle describes the data as covering 2024–2025. It has no date for each funding record and no incubation status or operating milestone fields, so the dashboard does not show dated trends or infer those details. Amounts are treated as unavailable when blank or not parseable as USD.
+Kaggle describes the dataset as covering 2024–2025, but it does not provide a date for each funding record, incubation status, or operating milestones. The dashboard reports the fields supplied by the source and does not infer those details. Blank or unparseable funding amounts are treated as unavailable.
+
+## Modeling note
+
+This dashboard currently uses descriptive analysis and interactive charts; it does not make predictions. XGBoost could be added for a defined prediction task, but this source has only 25 records and no outcome or per-record date field. A model trained on it would be prone to overfitting and would not support dependable conclusions. For a useful model, first collect a larger dataset and define an outcome to predict, such as follow-on funding or exit status. XGBoost can produce predictions and feature-importance values; those results can then be visualized with charts.
