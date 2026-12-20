@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from html import escape
+from io import BytesIO
 from pathlib import Path
+import sqlite3
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from openpyxl.styles import Font, PatternFill
+from openpyxl.utils import get_column_letter
 
 
 APP_DIR = Path(__file__).resolve().parent
 DATA_FILE = APP_DIR / "data" / "startups_funding_dataset_2024_2025.csv"
+DB_FILE = APP_DIR / "data" / "startup_tracker.sqlite3"
 KAGGLE_URL = "https://www.kaggle.com/datasets/sufya6/startups-and-funding-dataset-20242025"
 
 NAME = "Startup Name"
@@ -70,13 +76,21 @@ def clean_text(values: pd.Series) -> pd.Series:
 
 
 @st.cache_data(show_spinner=False)
-def read_source(path: str) -> pd.DataFrame:
-    frame = pd.read_csv(path, dtype="string", keep_default_na=False, encoding="utf-8-sig")
+def read_seed(path: str) -> pd.DataFrame:
+    return pd.read_csv(path, dtype="string", keep_default_na=False, encoding="utf-8-sig")
+
+
+def prepare_records(frame: pd.DataFrame) -> pd.DataFrame:
     absent = [column for column in SOURCE_COLUMNS if column not in frame.columns]
     if absent:
         raise ValueError(f"Kaggle CSV is missing expected columns: {', '.join(absent)}")
 
-    frame["_row_number"] = range(2, len(frame) + 2)
+    frame = frame.copy()
+    if "_record_id" not in frame.columns:
+        frame["_record_id"] = range(1, len(frame) + 1)
+    if "Record source" not in frame.columns:
+        frame["Record source"] = "Kaggle"
+    frame["_row_number"] = range(1, len(frame) + 1)
     frame["_name"] = clean_text(frame[NAME])
     frame["_industry"] = clean_text(frame[INDUSTRY])
     frame["_country"] = clean_text(frame[COUNTRY])
@@ -88,6 +102,101 @@ def read_source(path: str) -> pd.DataFrame:
     amount_text = amount_text.str.replace(r"\s+", "", regex=True)
     frame["_amount_usd"] = pd.to_numeric(amount_text, errors="coerce")
     return frame
+
+
+def initialize_database(db_path: Path, seed_path: Path) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    seed = read_seed(str(seed_path))
+    with sqlite3.connect(db_path, timeout=30) as connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS startups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                origin TEXT NOT NULL,
+                startup_name TEXT,
+                industry TEXT,
+                country TEXT,
+                funding_stage TEXT,
+                raised_amount_usd TEXT,
+                investors TEXT
+            )
+            """
+        )
+        count = connection.execute("SELECT COUNT(*) FROM startups").fetchone()[0]
+        if count == 0:
+            rows = [
+                ("Kaggle", *(None if pd.isna(value) else str(value) for value in row))
+                for row in seed[SOURCE_COLUMNS].itertuples(index=False, name=None)
+            ]
+            connection.executemany(
+                """
+                INSERT INTO startups
+                    (origin, startup_name, industry, country, funding_stage, raised_amount_usd, investors)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+
+
+def load_records(db_path: Path, seed_path: Path) -> pd.DataFrame:
+    initialize_database(db_path, seed_path)
+    with sqlite3.connect(db_path, timeout=30) as connection:
+        frame = pd.read_sql_query(
+            """
+            SELECT
+                id AS _record_id,
+                origin AS "Record source",
+                startup_name AS "Startup Name",
+                industry AS "Industry",
+                country AS "Country",
+                funding_stage AS "Funding Stage",
+                raised_amount_usd AS "Raised Amount (USD)",
+                investors AS "Investors"
+            FROM startups
+            ORDER BY id
+            """,
+            connection,
+        )
+    return prepare_records(frame)
+
+
+def add_record(values: tuple[str | None, ...]) -> None:
+    with sqlite3.connect(DB_FILE, timeout=30) as connection:
+        connection.execute(
+            """
+            INSERT INTO startups
+                (origin, startup_name, industry, country, funding_stage, raised_amount_usd, investors)
+            VALUES ('User added', ?, ?, ?, ?, ?, ?)
+            """,
+            values,
+        )
+
+
+def update_record(record_id: int, values: tuple[str | None, ...]) -> None:
+    with sqlite3.connect(DB_FILE, timeout=30) as connection:
+        connection.execute(
+            """
+            UPDATE startups
+            SET origin = 'User edited',
+                startup_name = ?,
+                industry = ?,
+                country = ?,
+                funding_stage = ?,
+                raised_amount_usd = ?,
+                investors = ?
+            WHERE id = ?
+            """,
+            (*values, record_id),
+        )
+
+
+def optional_text(value: str) -> str | None:
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def display_text(value: object) -> str:
+    return "" if pd.isna(value) else str(value)
 
 
 def money(value: float | int | None) -> str:
@@ -120,7 +229,7 @@ def chart_style(fig, height: int = 340):
 
 def get_filtered(frame: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, str | None]]:
     st.sidebar.markdown("### Explore the records")
-    st.sidebar.caption("The dataset has 25 company funding records and no per-round dates.")
+    st.sidebar.caption(f"The working set has {len(frame):,} startup records and no per-round dates.")
     query = st.sidebar.text_input("Startup name", placeholder="Search a company")
 
     industries = sorted(frame["_industry"].dropna().unique().tolist())
@@ -148,7 +257,96 @@ def get_filtered(frame: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, str | Non
     }
 
 
-def show_overview(frame: pd.DataFrame) -> None:
+def funding_breakdown(frame: pd.DataFrame, field: str) -> pd.DataFrame:
+    label = {
+        "_stage": "Funding stage",
+        "_country": "Country",
+        "_industry": "Industry",
+    }[field]
+    if frame.empty:
+        return pd.DataFrame(columns=[label, "Record count", "Startup count", "Reported amount (USD)"])
+    grouped = frame.dropna(subset=[field]).groupby(field).agg(
+        record_count=("_record_id", "count"),
+        startup_count=("_name", "nunique"),
+        reported_amount_usd=("_amount_usd", lambda amounts: amounts.sum(min_count=1)),
+    ).reset_index()
+    return grouped.rename(
+        columns={
+            field: label,
+            "record_count": "Record count",
+            "startup_count": "Startup count",
+            "reported_amount_usd": "Reported amount (USD)",
+        }
+    ).sort_values("Reported amount (USD)", ascending=False, na_position="last")
+
+
+def quality_summary(source: pd.DataFrame) -> pd.DataFrame:
+    duplicate_mask = source.duplicated(subset=SOURCE_COLUMNS, keep=False)
+    checks = [
+        ("Startup name", int(source["_name"].isna().sum()), "Required company identifier"),
+        ("Industry", int(source["_industry"].isna().sum()), "Blank or unavailable source value"),
+        ("Country", int(source["_country"].isna().sum()), "Blank or unavailable source value"),
+        ("Funding stage", int(source["_stage"].isna().sum()), "Blank or unavailable source value"),
+        ("Raised amount", int(source["_amount_usd"].isna().sum()), "Blank, unavailable or unparseable USD amount"),
+        ("Investor information", int(source["_investors"].isna().sum()), "Blank or unavailable source value"),
+        ("Exact duplicate records", int(duplicate_mask.sum()), "Rows repeated across all source fields"),
+    ]
+    return pd.DataFrame(checks, columns=["Check", "Issue count", "Details"])
+
+
+def build_summary_report(
+    frame: pd.DataFrame,
+    full_source: pd.DataFrame,
+    active_filters: dict[str, str | None],
+) -> bytes:
+    total = frame["_amount_usd"].sum(min_count=1)
+    filter_text = "; ".join(f"{label}: {value}" for label, value in active_filters.items() if value) or "None"
+    summary = pd.DataFrame(
+        [
+            ("Generated (UTC)", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")),
+            ("Report scope", "Records matching the selected filters"),
+            ("Active filters", filter_text),
+            ("Startup records", len(frame)),
+            ("Unique startups", frame["_name"].nunique()),
+            ("Countries", frame["_country"].nunique()),
+            ("Funding stages", frame["_stage"].nunique()),
+            ("Records with parseable USD amounts", int(frame["_amount_usd"].notna().sum())),
+            ("Reported funding total (USD)", None if pd.isna(total) else float(total)),
+        ],
+        columns=["Metric", "Value"],
+    )
+    records = frame[[*SOURCE_COLUMNS, "Record source"]].copy()
+    records["Parsed amount (USD)"] = frame["_amount_usd"]
+    sheets = {
+        "Summary": summary,
+        "Funding by stage": funding_breakdown(frame, "_stage"),
+        "Funding by country": funding_breakdown(frame, "_country"),
+        "Funding by industry": funding_breakdown(frame, "_industry"),
+        "Records": records,
+        "Data quality": quality_summary(full_source),
+    }
+
+    buffer = BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        for sheet_name, data in sheets.items():
+            data.to_excel(writer, sheet_name=sheet_name, index=False)
+        for worksheet in writer.book.worksheets:
+            worksheet.freeze_panes = "A2"
+            worksheet.auto_filter.ref = worksheet.dimensions
+            for cell in worksheet[1]:
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = PatternFill(fill_type="solid", fgColor="143A40")
+            for column in worksheet.columns:
+                width = min(52, max(12, max(len(str(cell.value or "")) for cell in column) + 2))
+                worksheet.column_dimensions[get_column_letter(column[0].column)].width = width
+    return buffer.getvalue()
+
+
+def show_overview(
+    frame: pd.DataFrame,
+    full_source: pd.DataFrame,
+    active_filters: dict[str, str | None],
+) -> None:
     total = frame["_amount_usd"].sum(min_count=1)
     startups = frame["_name"].nunique()
     countries = frame["_country"].nunique()
@@ -162,6 +360,14 @@ def show_overview(frame: pd.DataFrame) -> None:
     second_row[0].metric("Countries", f"{countries:,}")
     second_row[1].metric("Funding stages", f"{stages:,}")
     st.caption(f"{disclosed:,} of {len(frame):,} visible records have a parseable USD amount.")
+    report = build_summary_report(frame, full_source, active_filters)
+    st.download_button(
+        "Download summary report (Excel)",
+        report,
+        file_name="startup_tracker_summary.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        help="Includes summary metrics, funding breakdowns, visible records, and full-dataset quality checks.",
+    )
 
     left, right = st.columns(2)
     with left:
@@ -209,20 +415,34 @@ def show_overview(frame: pd.DataFrame) -> None:
     view = frame.copy().sort_values("_amount_usd", ascending=False, na_position="last")
     view["Reported amount (USD)"] = view["_amount_usd"].map(lambda value: f"${value:,.0f}" if pd.notna(value) else "Unavailable")
     st.dataframe(
-        view[[NAME, INDUSTRY, COUNTRY, STAGE, "Reported amount (USD)", INVESTORS]],
+        view[[NAME, INDUSTRY, COUNTRY, STAGE, "Reported amount (USD)", INVESTORS, "Record source"]],
         hide_index=True,
         width="stretch",
         height=440,
     )
+    export = view[[*SOURCE_COLUMNS, "Record source"]].to_csv(index=False).encode("utf-8-sig")
+    st.download_button(
+        "Download visible records (CSV)",
+        export,
+        "startup_tracker_visible_records.csv",
+        "text/csv",
+    )
 
 
 def show_company_profile(frame: pd.DataFrame) -> None:
-    names = sorted(frame["_name"].dropna().unique().tolist())
-    if not names:
+    record_ids = sorted(int(value) for value in frame["_record_id"].dropna().unique().tolist())
+    if not record_ids:
         st.info("No startup names match these filters.")
         return
-    selected = st.selectbox("Choose a startup", names, label_visibility="collapsed")
-    row = frame.loc[frame["_name"] == selected].iloc[0]
+    rows_by_id = {int(row["_record_id"]): row for _, row in frame.iterrows()}
+    selected_id = st.selectbox(
+        "Choose a startup",
+        record_ids,
+        format_func=lambda record_id: f"{display_text(rows_by_id[record_id]['_name']) or 'Unnamed startup'} · record {record_id}",
+        label_visibility="collapsed",
+    )
+    row = rows_by_id[selected_id]
+    selected = display_text(row["_name"]) or "Unnamed startup"
     st.markdown(f"<div class='section-heading' style='font-size:1.55rem'>{escape(selected)}</div>", unsafe_allow_html=True)
     a, b = st.columns(2)
     c, d = st.columns(2)
@@ -231,7 +451,8 @@ def show_company_profile(frame: pd.DataFrame) -> None:
     c.metric("Country", str(row["_country"]) if pd.notna(row["_country"]) else "Not provided")
     d.metric("Reported funding", money(row["_amount_usd"]))
 
-    st.markdown("#### Investors listed in the source")
+    st.caption(f"Record source: {display_text(row['Record source'])}")
+    st.markdown("#### Investors listed")
     investor_value = row["_investors"]
     if pd.isna(investor_value):
         st.caption("Investor information was not provided.")
@@ -239,6 +460,72 @@ def show_company_profile(frame: pd.DataFrame) -> None:
         investors = [value.strip() for value in str(investor_value).split(",") if value.strip()]
         st.write(" · ".join(investors))
     st.caption("The source has no per-round dates, so it cannot provide a dated funding timeline.")
+
+
+def show_manage_records(source: pd.DataFrame) -> None:
+    st.markdown('<div class="section-heading">Manage startup records</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="section-sub">Add a new startup or update an existing record. Changes are shared with everyone using this app.</div>',
+        unsafe_allow_html=True,
+    )
+    st.info(
+        "Records are saved in a local SQLite file. Streamlit Community Cloud storage is temporary, so edits may be lost after an app restart or redeploy. "
+        "For durable shared data, connect a hosted database."
+    )
+    add_tab, edit_tab = st.tabs(["Add startup", "Edit startup"])
+
+    with add_tab:
+        with st.form("add_startup_form", clear_on_submit=True):
+            startup_name = st.text_input(NAME, placeholder="Company name")
+            industry = st.text_input(INDUSTRY, placeholder="Industry")
+            country = st.text_input(COUNTRY, placeholder="Country")
+            funding_stage = st.text_input(STAGE, placeholder="Funding stage")
+            amount = st.text_input(AMOUNT, placeholder="e.g. 25000000", help="Optional. Commas and a leading dollar sign are accepted.")
+            investors = st.text_input(INVESTORS, placeholder="Investor names")
+            submitted = st.form_submit_button("Add startup")
+        if submitted:
+            if not startup_name.strip():
+                st.error("Enter a startup name before saving.")
+            else:
+                add_record(tuple(optional_text(value) for value in (startup_name, industry, country, funding_stage, amount, investors)))
+                st.success("Startup added to the working dataset.")
+                st.rerun()
+
+    with edit_tab:
+        if source.empty:
+            st.info("There are no records to edit.")
+            return
+        record_ids = sorted(int(value) for value in source["_record_id"].dropna().unique().tolist())
+        rows_by_id = {int(row["_record_id"]): row for _, row in source.iterrows()}
+        selected_id = st.selectbox(
+            "Choose a startup to edit",
+            record_ids,
+            format_func=lambda record_id: f"{display_text(rows_by_id[record_id]['_name']) or 'Unnamed startup'} · record {record_id}",
+        )
+        row = rows_by_id[selected_id]
+        with st.form(f"edit_startup_{selected_id}"):
+            startup_name = st.text_input(NAME, value=display_text(row[NAME]), key=f"edit_name_{selected_id}")
+            industry = st.text_input(INDUSTRY, value=display_text(row[INDUSTRY]), key=f"edit_industry_{selected_id}")
+            country = st.text_input(COUNTRY, value=display_text(row[COUNTRY]), key=f"edit_country_{selected_id}")
+            funding_stage = st.text_input(STAGE, value=display_text(row[STAGE]), key=f"edit_stage_{selected_id}")
+            amount = st.text_input(
+                AMOUNT,
+                value=display_text(row[AMOUNT]),
+                key=f"edit_amount_{selected_id}",
+                help="Optional. Commas and a leading dollar sign are accepted.",
+            )
+            investors = st.text_input(INVESTORS, value=display_text(row[INVESTORS]), key=f"edit_investors_{selected_id}")
+            submitted = st.form_submit_button("Save changes")
+        if submitted:
+            if not startup_name.strip():
+                st.error("Enter a startup name before saving.")
+            else:
+                update_record(
+                    selected_id,
+                    tuple(optional_text(value) for value in (startup_name, industry, country, funding_stage, amount, investors)),
+                )
+                st.success("Startup changes saved.")
+                st.rerun()
 
 
 def build_review_rows(source: pd.DataFrame) -> pd.DataFrame:
@@ -286,9 +573,9 @@ def show_data_quality(source: pd.DataFrame) -> None:
         ("Investor information", int(source["_investors"].isna().sum()), "Blank or unavailable source value"),
         ("Exact duplicate records", int(duplicate_mask.sum()), "Rows repeated across all source fields"),
     ]
-    st.markdown('<div class="section-heading">Source quality checks</div>', unsafe_allow_html=True)
-    st.markdown('<div class="section-sub">Checks run against every Kaggle row before dashboard filters.</div>', unsafe_allow_html=True)
-    st.info("The dataset provides company, funding stage, amount, country, industry and investors. It contains no per-round dates, incubation status or operating milestones.", icon="ℹ️")
+    st.markdown('<div class="section-heading">Data quality checks</div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-sub">Checks run against every working record, including user additions and edits.</div>', unsafe_allow_html=True)
+    st.info("The original Kaggle dataset provides company, funding stage, amount, country, industry and investors. It contains no per-round dates, incubation status or operating milestones.", icon="ℹ️")
 
     left, right = st.columns(2)
     for index, (label, count, detail) in enumerate(checks):
@@ -305,20 +592,22 @@ def show_data_quality(source: pd.DataFrame) -> None:
     review = build_review_rows(source)
     st.markdown("#### Records to review")
     if review.empty:
-        st.success(f"All {len(source):,} source records passed these completeness and duplicate checks.")
+        st.success(f"All {len(source):,} working records passed these completeness and duplicate checks.")
         return
 
-    st.caption(f"{len(review):,} source rows have at least one quality flag. The original Kaggle fields are preserved.")
+    st.caption(f"{len(review):,} working records have at least one quality flag.")
     review["Parsed amount (USD)"] = review["_amount_usd"].map(lambda value: f"${value:,.0f}" if pd.notna(value) else "Unavailable")
+    review_export = review[["_record_id", "Record source", NAME, INDUSTRY, COUNTRY, STAGE, "Parsed amount (USD)", INVESTORS, "Quality flags"]].copy()
+    review_export = review_export.rename(columns={"_record_id": "Record ID"})
     st.dataframe(
-        review[["_row_number", NAME, INDUSTRY, COUNTRY, STAGE, "Parsed amount (USD)", INVESTORS, "Quality flags"]].rename(columns={"_row_number": "CSV row"}),
+        review_export,
         hide_index=True,
         width="stretch",
         height=415,
     )
     st.download_button(
         "Download flagged rows",
-        review.to_csv(index=False).encode("utf-8-sig"),
+        review_export.to_csv(index=False).encode("utf-8-sig"),
         "startup_tracker_quality_review.csv",
         "text/csv",
     )
@@ -330,9 +619,9 @@ def main() -> None:
         st.error(f"The Kaggle CSV is missing: {DATA_FILE}")
         st.stop()
     try:
-        source = read_source(str(DATA_FILE))
-    except (ValueError, pd.errors.ParserError) as error:
-        st.error(f"Could not read the Kaggle dataset: {error}")
+        source = load_records(DB_FILE, DATA_FILE)
+    except (OSError, sqlite3.Error, ValueError, pd.errors.ParserError) as error:
+        st.error(f"Could not load the startup records: {error}")
         st.stop()
 
     filtered, active = get_filtered(source)
@@ -340,7 +629,7 @@ def main() -> None:
         "<div class='hero'><div><div class='eyebrow'>Global · startup funding records</div>"
         "<h1>Startup tracker</h1>"
         "<p>Explore funding stages, amounts, industries and investors in the Kaggle 2024–25 dataset.</p></div>"
-        f"<div class='hero-badge'><strong>Kaggle dataset · 2024–25</strong>{len(source):,} startup records<br>"
+        f"<div class='hero-badge'><strong>Kaggle dataset · 2024–25</strong>{len(source):,} working records<br>"
         f"{source['_country'].nunique():,} countries · {source['_stage'].nunique():,} stages</div></div>",
         unsafe_allow_html=True,
     )
@@ -352,14 +641,18 @@ def main() -> None:
     )
 
     filter_labels = [f"{label}: {value}" for label, value in active.items() if value]
-    st.caption(f"Showing {len(filtered):,} of {len(source):,} source records" + (" · " + " · ".join(filter_labels) if filter_labels else ""))
-    overview_tab, profile_tab, quality_tab = st.tabs(["Overview", "Company profile", "Data quality"])
+    st.caption(f"Showing {len(filtered):,} of {len(source):,} working records" + (" · " + " · ".join(filter_labels) if filter_labels else ""))
+    overview_tab, profile_tab, quality_tab, manage_tab = st.tabs(
+        ["Overview", "Company profile", "Data quality", "Manage records"]
+    )
     with overview_tab:
-        show_overview(filtered)
+        show_overview(filtered, source, active)
     with profile_tab:
         show_company_profile(filtered)
     with quality_tab:
         show_data_quality(source)
+    with manage_tab:
+        show_manage_records(source)
 
     st.markdown("<div style='height:18px'></div>", unsafe_allow_html=True)
     st.caption("Funding amounts are shown in USD as reported. The 2024–25 coverage is stated in the Kaggle dataset title; individual record dates are not provided.")
